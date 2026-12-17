@@ -89,8 +89,8 @@ class TestVCruiseHelper(OpenpilotTestCase):
     """
 
     # NOTE: enabled is always one frame behind the result from button press in controlsd
-    for enabled, pressed in ((False, False),
-                             (False, True),
+    # ACSPilot: upstream also starts with a release while disengaged, which here initializes the set speed (see test_ac_cruise)
+    for enabled, pressed in ((False, True),
                              (True, False)):
       CS = car.CarState(cruiseState={"available": True})
       CS.buttonEvents = [ButtonEvent(type=ButtonType.decelCruise, pressed=pressed)]

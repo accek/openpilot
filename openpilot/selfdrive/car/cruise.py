@@ -1,7 +1,7 @@
 import math
 import numpy as np
 
-from opendbc.car.structs import car
+from opendbc.car.structs import car, car_custom
 from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.car.cruise_ext import VCruiseHelperSP
 
@@ -29,30 +29,37 @@ CRUISE_INTERVAL_SIGN = {
 
 
 class VCruiseHelper(VCruiseHelperSP):
-  def __init__(self, CP, CP_SP):
+  def __init__(self, CP, CP_SP, CP_AC=None):
     VCruiseHelperSP.__init__(self, CP, CP_SP)
     self.CP = CP
+    self.CP_AC = CP_AC if CP_AC is not None else car_custom.CarParamsAC.new_message()
     self.v_cruise_kph = V_CRUISE_UNSET
     self.v_cruise_cluster_kph = V_CRUISE_UNSET
     self.v_cruise_kph_last = 0
-    self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
+    # ACSPilot adds a dedicated SET button (sets cruise speed to current vEgo)
+    self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0, ButtonType.setCruise: 0}
     self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
 
   @property
   def v_cruise_initialized(self):
     return self.v_cruise_kph != V_CRUISE_UNSET
 
-  def update_v_cruise(self, CS, enabled, is_metric):
+  @property
+  def resume_buttons(self):
+    # ACSPilot: optionally treat the accel button as a resume button
+    return (ButtonType.accelCruise, ButtonType.resumeCruise) if self.CP_AC.accelButtonResumesCruise \
+           else (ButtonType.accelCruise,)
+
+  def update_v_cruise(self, CS, enabled, is_metric, initial_speed: int = V_CRUISE_INITIAL):
     self.v_cruise_kph_last = self.v_cruise_kph
 
     self.get_minimum_set_speed(is_metric)
 
-    _enabled = self.update_enabled_state(CS, enabled)
-
     if CS.cruiseState.available:
-      if not self.CP.pcmCruise or (not self.CP_SP.pcmCruiseSpeed and _enabled):
-        # if stock cruise is completely disabled, then we can use our own set speed logic
-        self._update_v_cruise_non_pcm(CS, _enabled, is_metric)
+      if not self.CP.pcmCruise or not self.CP_SP.pcmCruiseSpeed:
+        # ACSPilot: when openpilot owns the set speed, run our own logic. This works even when ACC is not
+        # engaged, so the driver can set/adjust the cruise speed before activating ACC.
+        self._update_v_cruise_non_pcm(CS, enabled, is_metric, initial_speed)
         self.update_speed_limit_assist_v_cruise_non_pcm()
         self.v_cruise_cluster_kph = self.v_cruise_kph
       else:
@@ -71,11 +78,9 @@ class VCruiseHelper(VCruiseHelperSP):
     if not self.CP.pcmCruise or not self.CP_SP.pcmCruiseSpeed:
       self.update_button_timers(CS, enabled)
 
-  def _update_v_cruise_non_pcm(self, CS, enabled, is_metric):
+  def _update_v_cruise_non_pcm(self, CS, enabled, is_metric, initial_speed):
     # handle button presses. TODO: this should be in state_control, but a decelCruise press
     # would have the effect of both enabling and changing speed is checked after the state transition
-    if not enabled:
-      return
 
     long_press = False
     button_type = None
@@ -98,13 +103,18 @@ class VCruiseHelper(VCruiseHelperSP):
     if button_type is None:
       return
 
+    # ACSPilot: if the user is setting speed before activating ACC for the first time, just set the initial value
+    if not self.v_cruise_initialized:
+      self.initialize_v_cruise(CS, initial_speed)
+      return
+
     # Don't adjust speed when pressing resume to exit standstill
     cruise_standstill = self.button_change_states[button_type]["standstill"] or CS.cruiseState.standstill
-    if button_type == ButtonType.accelCruise and cruise_standstill:
+    if button_type in self.resume_buttons and cruise_standstill:
       return
 
     # Don't adjust speed if we've enabled since the button was depressed (some ports enable on rising edge)
-    if not self.button_change_states[button_type]["enabled"]:
+    if enabled and not self.button_change_states[button_type]["enabled"]:
       return
 
     # Speed Limit Assist for Non PCM long cars.
@@ -113,14 +123,22 @@ class VCruiseHelper(VCruiseHelperSP):
     if self.update_speed_limit_assist_pre_active_confirmed(button_type):
       return
 
-    long_press, v_cruise_delta = VCruiseHelperSP.update_v_cruise_delta(self, long_press, v_cruise_delta)
-    if long_press and self.v_cruise_kph % v_cruise_delta != 0:  # partial interval
-      self.v_cruise_kph = CRUISE_NEAREST_FUNC[button_type](self.v_cruise_kph / v_cruise_delta) * v_cruise_delta
-    else:
-      self.v_cruise_kph += v_cruise_delta * CRUISE_INTERVAL_SIGN[button_type]
+    # ACSPilot: car-param-driven setpoint increments (large step + optional long-press inversion)
+    if button_type in (ButtonType.decelCruise, ButtonType.accelCruise):
+      if self.CP_AC.cruiseLongPressReverse:
+        long_press = not long_press
+      v_cruise_delta = v_cruise_delta * (self.CP_AC.cruiseLargeStep if long_press else 1)
+      if long_press and self.v_cruise_kph % v_cruise_delta != 0:  # partial interval
+        self.v_cruise_kph = CRUISE_NEAREST_FUNC[button_type](self.v_cruise_kph / v_cruise_delta) * v_cruise_delta
+      else:
+        self.v_cruise_kph += v_cruise_delta * CRUISE_INTERVAL_SIGN[button_type]
 
-    # If set is pressed while overriding, clip cruise speed to minimum of vEgo
-    if CS.gasPressed and button_type in (ButtonType.decelCruise, ButtonType.setCruise):
+    # ACSPilot: SET sets the cruise speed to the current speed
+    if button_type == ButtonType.setCruise:
+      self.v_cruise_kph = CS.vEgo * CV.MS_TO_KPH
+
+    # If decel is pressed while overriding, clip cruise speed to minimum of vEgo
+    if CS.gasPressed and button_type == ButtonType.decelCruise and self.CP_AC.decelButtonLimitedToVEgoWhenOverriding:
       self.v_cruise_kph = max(self.v_cruise_kph, CS.vEgo * CV.MS_TO_KPH)
 
     self.v_cruise_kph = np.clip(round(self.v_cruise_kph, 1), self.v_cruise_min, V_CRUISE_MAX)
@@ -142,7 +160,18 @@ class VCruiseHelper(VCruiseHelperSP):
     if self.CP.pcmCruise:
       return
 
-    if any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in CS.buttonEvents) and self.v_cruise_initialized:
+    # ACSPilot: with resumeButtonSetsDefaultVCruise resume restores the previous setpoint when one exists,
+    # and otherwise engages at the current speed. We key off v_cruise_kph_last (the setpoint as of the
+    # previous frame) rather than v_cruise_initialized, because card re-runs initialize_v_cruise on the
+    # enable edge after _update_v_cruise_non_pcm already set the speed this frame: at that point
+    # v_cruise_initialized is already True, but v_cruise_kph_last still holds the pre-engage value (the
+    # UNSET sentinel (255) on a genuinely fresh engage), so a fresh engage correctly falls to current speed.
+    resume_pressed = any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in CS.buttonEvents)
+    if self.CP_AC.resumeButtonSetsDefaultVCruise:
+      restore_previous = resume_pressed and self.v_cruise_kph_last != V_CRUISE_UNSET
+    else:
+      restore_previous = resume_pressed and self.v_cruise_initialized
+    if restore_previous:
       self.v_cruise_kph = self.v_cruise_kph_last
     else:
       self.v_cruise_kph = int(round(np.clip(max(CS.vEgo * CV.MS_TO_KPH, initial_speed), V_CRUISE_INITIAL, V_CRUISE_MAX)))
