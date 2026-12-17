@@ -205,6 +205,11 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"MadsMainCruiseAllowed", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"MadsSteeringMode", {PERSISTENT | BACKUP, INT, "0"}},
     {"MadsUnifiedEngagementMode", {PERSISTENT | BACKUP, BOOL, "1"}},
+    // ACSPilot: speed-based lateral pause/resume (steering takeover at low speed)
+    {"MadsPauseSpeedEnabled", {PERSISTENT | BACKUP, BOOL}},
+    {"MadsPauseSpeed", {PERSISTENT | BACKUP, INT, "0"}},
+    {"MadsResumeSpeedEnabled", {PERSISTENT | BACKUP, BOOL}},
+    {"MadsResumeSpeed", {PERSISTENT | BACKUP, INT, "0"}},
 
     // Model Manager params
     {"ModelManager_ActiveBundle", {PERSISTENT, JSON}},
@@ -249,6 +254,17 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ToyotaTSS2Smooth", {PERSISTENT | BACKUP, BOOL, "0"}},
 
     {"BlindSpot", {PERSISTENT | BACKUP, BOOL, "0"}},
+
+    // --- acspilot params --- //
+    {"CarParamsAC", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, BYTES}},
+    {"CarParamsACCache", {CLEAR_ON_MANAGER_START, BYTES}},
+    {"CarParamsACPersistent", {PERSISTENT, BYTES}},
+    {"StockAccOverrideSpeed", {PERSISTENT | BACKUP, INT, "0"}},
+    {"UploadOnMetered", {PERSISTENT | BACKUP, BOOL}},
+    {"UpdateOnMetered", {PERSISTENT | BACKUP, BOOL}},
+    {"PreferTorqueTune", {PERSISTENT, BOOL}},  // replaced by EnforceTorqueControl, only kept for params_migration
+    {"RequirePresetAtBoot", {PERSISTENT | BACKUP, BOOL}},
+    {"PresetSelected", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, BOOL}},
 
     // sunnypilot model params
     {"CameraOffset", {PERSISTENT | BACKUP, FLOAT, "0.0"}},

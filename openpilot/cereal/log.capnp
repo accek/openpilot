@@ -2,6 +2,7 @@ using Cxx = import "/include/c++.capnp";
 $Cxx.namespace("cereal");
 
 using Car = import "/car.capnp";
+using CarCustom = import "/car_custom.capnp";
 using Deprecated = import "deprecated.capnp";
 using Custom = import "custom.capnp";
 
@@ -2666,13 +2667,13 @@ struct Event {
     modelDataV2SP @116 :Custom.ModelDataV2SP;
     gpsLocationSP @136 :Custom.GpsLocationSP;
     customReserved11 @137 :Custom.CustomReserved11;
-    customReserved12 @138 :Custom.CustomReserved12;
-    customReserved13 @139 :Custom.CustomReserved13;
-    customReserved14 @140 :Custom.CustomReserved14;
-    customReserved15 @141 :Custom.CustomReserved15;
-    customReserved16 @142 :Custom.CustomReserved16;
-    customReserved17 @143 :Custom.CustomReserved17;
-    customReserved18 @144 :Custom.CustomReserved18;
+    carStateAC @138 :CarCustom.CarStateAC;
+    carParamsAC @139 :CarCustom.CarParamsAC;
+    carControlAC @140 :CarCustom.CarControlAC;
+    driverAssistanceAC @141 :Custom.DriverAssistanceAC;
+    onroadEventsAC @142 :Custom.OnroadEventsAC;
+    controlsStateAC @143 :Custom.ControlsStateAC;
+    selfdriveStateAC @144 :Custom.SelfdriveStateAC;
     customReserved19 @145 :Custom.CustomReserved19;
 
     # *********** legacy + deprecated ***********
