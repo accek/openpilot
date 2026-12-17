@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from openpilot.cereal import log
 import openpilot.cereal.messaging as messaging
 from openpilot.common.api import Api
-from openpilot.common.utils import get_upload_stream
+from openpilot.common.utils import get_upload_stream, is_metered
 from openpilot.common.params import Params
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.hardware.hw import Paths
@@ -255,7 +255,9 @@ def main(exit_event: threading.Event | None = None) -> None:
         time.sleep(60 if offroad else 5)
       continue
 
-    success = uploader.step(sm['deviceState'].networkType.raw, sm['deviceState'].networkMetered)
+    # ACSPilot: UploadOnMetered force-allows uploads on metered connections (default off keeps native throttling)
+    metered = is_metered(sm['deviceState'].networkMetered, params.get_bool("UploadOnMetered"))
+    success = uploader.step(sm['deviceState'].networkType.raw, metered)
     if success is None:
       backoff = 60 if offroad else 5
     elif success:
