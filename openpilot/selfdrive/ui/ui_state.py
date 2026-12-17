@@ -17,6 +17,7 @@ from openpilot.common.hardware.usb import cable_connected, get_usb_state, is_che
 from openpilot.selfdrive.modeld.helpers import chestnut_compiled
 from openpilot.selfdrive.selfdrived.alertmanager import OFFROAD_ALERTS
 
+from openpilot.selfdrive.ui.acspilot.brightness import CAR_BRIGHTNESS_MIN, lightness_to_brightness, screen_brightness_to_light_sensor
 from openpilot.selfdrive.ui.sunnypilot.ui_state import UIStateSP, DeviceSP
 
 BACKLIGHT_OFFROAD = 65 if HARDWARE.get_device_type() == "mici" else 50
@@ -121,6 +122,7 @@ class UIState(UIStateSP):
     self.is_body: bool | None = False
     self.CP: car.CarParams | None = None
     self.light_sensor: float = -1.0
+    self.light_sensor_from_car: bool = False  # ACSPilot
 
     self._params_thread: threading.Thread | None = None
 
@@ -185,8 +187,13 @@ class UIState(UIStateSP):
     elif not self.sm.alive["pandaStates"]:
       self.panda_type = log.PandaState.PandaType.unknown
 
+    # ACSPilot: prefer the car-reported screen brightness (e.g. VW Dimmung) over the camera light sensor.
+    # Use the latest alive value rather than only fresh updates, so camera frames don't take over in between.
+    self.light_sensor_from_car = self.sm.alive["carStateAC"] and self.sm["carStateAC"].screenBrightness > 0
+    if self.light_sensor_from_car:
+      self.light_sensor = screen_brightness_to_light_sensor(self.sm["carStateAC"].screenBrightness)
     # Handle wide road camera state updates
-    if self.sm.updated["wideRoadCameraState"]:
+    elif self.sm.updated["wideRoadCameraState"]:
       cam_state = self.sm["wideRoadCameraState"]
       self.light_sensor = max(100.0 - cam_state.exposureValPercent, 0.0)
     elif not self.sm.alive["wideRoadCameraState"] or not self.sm.valid["wideRoadCameraState"]:
@@ -211,7 +218,7 @@ class UIState(UIStateSP):
       else:
         self.status = UIStatus.ENGAGED if ss.enabled else UIStatus.DISENGAGED
 
-      self.status = UIStatus(UIStateSP.update_status(ss, self.sm["selfdriveStateSP"], self.sm["onroadEvents"]))
+      self.status = UIStatus(UIStateSP.update_status(ss, self.sm["selfdriveStateSP"], self.sm["onroadEvents"], self.sm["selfdriveStateAC"]))
 
     # Check for engagement state changes
     if self.engaged != self._engaged_prev:
@@ -369,6 +376,7 @@ class Device(DeviceSP):
 
   def _update_brightness(self):
     clipped_brightness = self._offroad_brightness
+    auto_floor = BRIGHTNESS_MIN
 
     if ui_state.started and ui_state.light_sensor >= 0:
       clipped_brightness = ui_state.light_sensor
@@ -379,16 +387,20 @@ class Device(DeviceSP):
       else:
         clipped_brightness = ((clipped_brightness + 16.0) / 116.0) ** 3.0
 
-      min_brightness = BRIGHTNESS_MIN
-      if gui_app.sunnypilot_ui():
-        min_brightness = DeviceSP.set_min_onroad_brightness(ui_state, min_brightness)
+      if ui_state.light_sensor_from_car:  # ACSPilot
+        clipped_brightness = lightness_to_brightness(clipped_brightness)
+        auto_floor = CAR_BRIGHTNESS_MIN
+      else:
+        min_brightness = BRIGHTNESS_MIN
+        if gui_app.sunnypilot_ui():
+          min_brightness = DeviceSP.set_min_onroad_brightness(ui_state, min_brightness)
 
-      clipped_brightness = float(np.interp(clipped_brightness, [0, 1], [min_brightness, 100]))
+        clipped_brightness = float(np.interp(clipped_brightness, [0, 1], [min_brightness, 100]))
 
     brightness = self._brightness_filter.update(clipped_brightness)
 
     if gui_app.sunnypilot_ui():
-      brightness = DeviceSP.set_onroad_brightness(ui_state, self._awake, brightness, BRIGHTNESS_MIN, BACKLIGHT_MIN)
+      brightness = DeviceSP.set_onroad_brightness(ui_state, self._awake, brightness, auto_floor, BACKLIGHT_MIN)
       brightness, dim = DeviceSP.backlight_and_dim(brightness, BACKLIGHT_MIN, dims=BRIGHTNESS_MIN < BACKLIGHT_MIN)
       gui_app.set_dim(dim)
     else:
@@ -404,10 +416,12 @@ class Device(DeviceSP):
 
   def _update_wakefulness(self):
     # Handle interactive timeout
-    ignition_just_turned_off = not ui_state.ignition and self._ignition
+    # ACSPilot: any ignition change wakes the screen, also ignition-on, so a device that timed out while waiting for a
+    # preset (ignition no longer keeps it awake) shows the picker when the car starts
+    ignition_changed = ui_state.ignition != self._ignition
     self._ignition = ui_state.ignition
 
-    if ignition_just_turned_off or any(ev.left_down for ev in gui_app.mouse_events):
+    if ignition_changed or any(ev.left_down for ev in gui_app.mouse_events):
       if gui_app.sunnypilot_ui():
         DeviceSP.wake_from_dimmed_onroad_brightness(ui_state, gui_app.mouse_events)
 
@@ -419,7 +433,8 @@ class Device(DeviceSP):
         callback()
     self._prev_timed_out = interaction_timeout
 
-    self._set_awake(ui_state.ignition or not interaction_timeout or PC)
+    # ACSPilot: only stay awake on ignition once onroad, so the screen times out if no preset was picked at boot
+    self._set_awake((ui_state.ignition and ui_state.started) or not interaction_timeout or PC)
 
   def _set_awake(self, on: bool, _ui_state=None):
     # screensaver holds _awake True, so waking is not a state change

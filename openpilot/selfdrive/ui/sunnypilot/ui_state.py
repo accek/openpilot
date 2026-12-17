@@ -8,7 +8,7 @@ from collections.abc import Callable
 from enum import Enum
 
 from openpilot.cereal import messaging, log, custom
-from opendbc.car.structs import car
+from opendbc.car.structs import car, car_custom
 from opendbc.sunnypilot.car.interfaces import has_bsm
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.display import OnroadBrightness
@@ -40,11 +40,13 @@ class UIStateSP:
   def __init__(self):
     self.params = Params()
     self.CP_SP: custom.CarParamsSP | None = None
+    self.CP_AC: car_custom.CarParamsAC | None = None  # ACSPilot
     self.has_icbm: bool = False
     self.is_sp_release: bool = self.params.get_bool("IsReleaseSpBranch")
     self.sm_services_ext = [
       "modelManagerSP", "selfdriveStateSP", "longitudinalPlanSP", "backupManagerSP",
-      "lateralTorqueParameters", "carStateSP", "liveMapDataSP", "carParamsSP", "lateralDelay", "modelDataV2SP"
+      "lateralTorqueParameters", "carStateSP", "liveMapDataSP", "carParamsSP", "lateralDelay", "modelDataV2SP",
+      "selfdriveStateAC", "carStateAC",  # ACSPilot
     ]
 
     self.sunnylink_state = SunnylinkState()
@@ -127,7 +129,7 @@ class UIStateSP:
     return _ui_state.status.value in ("engaged", "lat_only")
 
   @staticmethod
-  def update_status(ss, ss_sp, onroad_evt) -> str:
+  def update_status(ss, ss_sp, onroad_evt, ss_ac) -> str:
     state = ss.state
     mads = ss_sp.mads
     mads_state = mads.state
@@ -135,7 +137,8 @@ class UIStateSP:
     if state == OpenpilotState.preEnabled:
       return "override"
 
-    if state == OpenpilotState.overriding:
+    # ACSPilot: do not show the grey override status when overriding only because stock ACC took over
+    if state == OpenpilotState.overriding and not ss_ac.overrideByStockAccOnly:
       if not mads.available:
         return "override"
 
@@ -168,6 +171,10 @@ class UIStateSP:
     if CP_SP_bytes is not None:
       self.CP_SP = messaging.log_from_bytes(CP_SP_bytes, custom.CarParamsSP)
       self.has_icbm = self.CP_SP.intelligentCruiseButtonManagementAvailable and self.params.get_bool("IntelligentCruiseButtonManagement")
+
+    CP_AC_bytes = self.params.get("CarParamsACPersistent")  # ACSPilot
+    if CP_AC_bytes is not None:
+      self.CP_AC = messaging.log_from_bytes(CP_AC_bytes, car_custom.CarParamsAC)
 
     self._enforce_constraints()
     source = get_active_source(chestnut=self.chestnut_present, chestnut_active=self.chestnut_active,
@@ -277,7 +284,8 @@ class DeviceSP:
       self.dismiss_screensaver(_ui_state)
 
     # blocked runs every frame, so write only when actually sleeping
-    if _ui_state.boot_offroad_mode == 1 and not on and not self._blocked_by_screensaver:
+    # ACSPilot: the screen can also time out with the ignition on while no preset is picked; that is not a parked sleep
+    if _ui_state.boot_offroad_mode == 1 and not on and not self._blocked_by_screensaver and not _ui_state.ignition:
       _ui_state.params.put_bool("OffroadMode", True)
 
   def dismiss_screensaver(self, _ui_state) -> None:
@@ -309,7 +317,8 @@ class DeviceSP:
       return 0.0
 
     # 3-22: 5% - 100%
-    return float((_ui_state.onroad_brightness - 2) * 5)
+    # ACSPilot: clamped, so an out-of-range param can't push the backlight past 100%
+    return float(min(max((_ui_state.onroad_brightness - 2) * 5, 0), 100))
 
   @staticmethod
   def backlight_and_dim(brightness: float, backlight_min: float, dims: bool) -> tuple[int, float]:
