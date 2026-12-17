@@ -5,10 +5,11 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+from openpilot.common.parameterized import parameterized
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.system.params_migration import TORQUE_CONTROL_TUNE_MIGRATION_VERSION, _migrate_model_bundle_slots, \
-  _migrate_torque_control_tune
+  _migrate_torque_control_tune, run_migration
 
 
 class TestModelBundleSlotMigration(OpenpilotTestCase):
@@ -65,3 +66,54 @@ class TestTorqueControlTuneMigration(OpenpilotTestCase):
     params.put("TorqueControlTune", 0.0, block=True)
     _migrate_torque_control_tune(params)
     assert params.get("TorqueControlTune") == 0.0
+
+
+class TestOnroadBrightnessValidation(OpenpilotTestCase):
+  # ACSPilot: out-of-range OnroadScreenOffBrightness (e.g. 50 from older presets) is reset to Auto.
+  @parameterized.expand([(50, 0), (23, 0), (-1, 0), (0, 0), (1, 1), (2, 2), (22, 22)])
+  def test_reset_out_of_range(self, value, expected):
+    params = Params()
+    params.put("OnroadScreenOffBrightnessMigrated", "1.0", block=True)
+    params.put("OnroadScreenOffTimerMigrated", "1.0", block=True)
+    params.put("OnroadScreenOffBrightness", value, block=True)
+    run_migration(params)
+    assert params.get("OnroadScreenOffBrightness") == expected
+
+
+class TestPreferTorqueTuneMigration(OpenpilotTestCase):
+  # ACSPilot: PreferTorqueTune was replaced by EnforceTorqueControl
+  def test_enables_enforce_torque_and_keeps_v0(self):
+    # 0.0 was seeded on every device and is the controller the fork ran, so it must survive the upstream cleanup
+    params = Params()
+    params.put_bool("PreferTorqueTune", True, block=True)
+    params.put("TorqueControlTune", 0.0, block=True)
+    run_migration(params)
+    assert params.get_bool("EnforceTorqueControl")
+    assert params.get("PreferTorqueTune") is None
+    assert params.get("TorqueControlTune") == 0.0
+
+  def test_runs_once(self):
+    params = Params()
+    params.put_bool("PreferTorqueTune", True, block=True)
+    run_migration(params)
+    params.put_bool("EnforceTorqueControl", False, block=True)
+    run_migration(params)
+    assert not params.get_bool("EnforceTorqueControl")
+
+  def test_disabled_or_unset_is_noop(self):
+    params = Params()
+    run_migration(params)
+    assert params.get("EnforceTorqueControl") is None
+    params.put_bool("PreferTorqueTune", False, block=True)
+    run_migration(params)
+    assert params.get("EnforceTorqueControl") is None
+
+  def test_not_enforced_with_nnlc(self):
+    # both together make sunnypilot turn both off
+    params = Params()
+    params.put_bool("PreferTorqueTune", True, block=True)
+    params.put_bool("NeuralNetworkLateralControl", True, block=True)
+    run_migration(params)
+    assert params.get("EnforceTorqueControl") is None
+    assert params.get_bool("NeuralNetworkLateralControl")
+    assert params.get("PreferTorqueTune") is None

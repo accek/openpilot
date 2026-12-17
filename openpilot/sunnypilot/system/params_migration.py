@@ -12,6 +12,7 @@ from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import CAR_LIST_JS
 ONROAD_BRIGHTNESS_MIGRATION_VERSION: str = "1.0"
 ONROAD_BRIGHTNESS_TIMER_MIGRATION_VERSION: str = "1.0"
 TORQUE_CONTROL_TUNE_MIGRATION_VERSION: str = "1.0"
+ONROAD_BRIGHTNESS_MAX = 22  # 0: Auto, 1: Auto (Dark), 2: Screen Off, 3-22: 5%-100%
 
 # index → seconds mapping for OnroadScreenOffTimer (SSoT)
 ONROAD_BRIGHTNESS_TIMER_VALUES = {0: 3, 1: 5, 2: 7, 3: 10, 4: 15, 5: 30, **{i: (i - 5) * 60 for i in range(6, 16)}}
@@ -117,6 +118,32 @@ def _migrate_torque_control_tune(_params):
     cloudlog.exception(f"Error migrating TorqueControlTune: {e}")
 
 
+def _validate_onroad_brightness(_params):
+  # ACSPilot: older presets wrote OnroadScreenOffBrightness=50, which is out of range (0-22) and drives the
+  # backlight to 240%, freezing it. Reset any out-of-range value to Auto.
+  try:
+    val = _params.get("OnroadScreenOffBrightness", return_default=True)
+    if not 0 <= val <= ONROAD_BRIGHTNESS_MAX:
+      _params.put("OnroadScreenOffBrightness", 0, block=True)
+      cloudlog.info(f"Reset out-of-range OnroadScreenOffBrightness {val} to 0 (Auto).")
+  except Exception as e:
+    cloudlog.exception(f"Error validating OnroadScreenOffBrightness: {e}")
+
+
+def _migrate_prefer_torque_tune(_params):
+  # ACSPilot: PreferTorqueTune is replaced by sunnypilot's EnforceTorqueControl. Removing the old param makes this
+  # one-time. Enforcing torque together with NNLC turns both off, and NNLC already implies the torque tune.
+  try:
+    if _params.get("PreferTorqueTune") is None:
+      return
+    if _params.get_bool("PreferTorqueTune") and not _params.get_bool("NeuralNetworkLateralControl"):
+      _params.put_bool("EnforceTorqueControl", True, block=True)
+      cloudlog.info("params_migration: PreferTorqueTune migrated to EnforceTorqueControl")
+    _params.remove("PreferTorqueTune")
+  except Exception as e:
+    cloudlog.exception(f"Error migrating PreferTorqueTune: {e}")
+
+
 def run_migration(_params):
   # migrate OnroadScreenOffBrightness
   if _params.get("OnroadScreenOffBrightnessMigrated") != ONROAD_BRIGHTNESS_MIGRATION_VERSION:
@@ -149,6 +176,8 @@ def run_migration(_params):
     except Exception as e:
       cloudlog.exception(f"Error migrating OnroadScreenOffTimer: {e}")
 
+  _validate_onroad_brightness(_params)
+
   _migrate_car_platform_bundle(_params)
 
   # seed TeslaMadsScreenButton for existing Tesla installs
@@ -156,5 +185,9 @@ def run_migration(_params):
 
   # seed the chestnut model slot from the pre-split single slot
   _migrate_model_bundle_slots(_params)
+
+  # must run before _migrate_torque_control_tune: the fork always drove the torque tune with the v0 controller, and
+  # TorqueControlTune=0.0 is only kept when EnforceTorqueControl is on
+  _migrate_prefer_torque_tune(_params)
 
   _migrate_torque_control_tune(_params)
