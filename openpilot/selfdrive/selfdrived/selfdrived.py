@@ -6,7 +6,7 @@ import threading
 import openpilot.cereal.messaging as messaging
 
 from openpilot.cereal import log, custom
-from opendbc.car.structs import car
+from opendbc.car.structs import car, car_custom
 from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient
 
@@ -33,6 +33,9 @@ from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.con
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 
+from openpilot.acspilot.selfdrive.selfdrived.events import EventsAC
+from openpilot.acspilot.selfdrive.selfdrived.helpers import combine_events, gap_button_personality_delta, override_by_stock_acc_only
+
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
 TESTING_CLOSET = "TESTING_CLOSET" in os.environ
@@ -45,6 +48,7 @@ PandaType = log.PandaState.PandaType
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
 EventName = log.OnroadEvent.EventName
+EventNameAC = custom.OnroadEventAC.EventName
 ButtonType = car.CarState.ButtonEvent.Type
 SafetyModel = car.CarParams.SafetyModel
 AlertLevel = log.DriverMonitoringState.AlertLevel
@@ -55,7 +59,7 @@ IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
 
 
 class SelfdriveD:
-  def __init__(self, CP=None, CP_SP=None):
+  def __init__(self, CP=None, CP_SP=None, CP_AC=None):
     self.params = Params()
 
     # Ensure the current branch is cached, otherwise the first cycle lags
@@ -75,6 +79,13 @@ class SelfdriveD:
     else:
       self.CP_SP = CP_SP
 
+    if CP_AC is None:
+      cloudlog.info("selfdrived is waiting for CarParamsAC")
+      self.CP_AC = messaging.log_from_bytes(self.params.get("CarParamsAC", block=True), car_custom.CarParamsAC)
+      cloudlog.info("selfdrived got CarParamsAC")
+    else:
+      self.CP_AC = CP_AC
+
     self.car_events = CarEvents(self.CP)
 
     self.pose_calibrator = PoseCalibrator()
@@ -87,7 +98,7 @@ class SelfdriveD:
     self.big_model_ready_t = 0.
 
     # Setup sockets
-    self.pm = messaging.PubMaster(['selfdriveState', 'onroadEvents'] + ['selfdriveStateSP', 'onroadEventsSP'])
+    self.pm = messaging.PubMaster(['selfdriveState', 'onroadEvents'] + ['selfdriveStateSP', 'onroadEventsSP'] + ['onroadEventsAC', 'selfdriveStateAC'])
 
     self.gps_location_service = get_gps_location_service(self.params)
     self.gps_packets = [self.gps_location_service]
@@ -95,6 +106,9 @@ class SelfdriveD:
     self.camera_packets = ["narrowRoadCameraState", "cabinCameraState", "wideRoadCameraState"]
 
     # TODO: de-couple selfdrived with card/conflate on carState without introducing controls mismatches
+    # ACSPilot: subscribe to carStateAC first. card sends carState, then carStateAC, and we read one of each per loop:
+    # the other order could leave one extra carState queued here, making it one frame stale for the whole drive.
+    self.car_state_sock_ac = messaging.sub_sock('carStateAC', timeout=20)
     self.car_state_sock = messaging.sub_sock('carState', timeout=20)
 
     ignore = self.sensor_packets + self.gps_packets + ['alertDebug', 'lateralManeuverPlan'] + ['modelDataV2SP', 'longitudinalPlanSP']
@@ -107,7 +121,7 @@ class SelfdriveD:
                                    'carOutput', 'driverMonitoringState', 'longitudinalPlan', 'deviceMotion', 'lateralDelay',
                                    'managerState', 'vehicleParameters', 'radarState', 'lateralTorqueParameters',
                                    'controlsState', 'carControl', 'driverAssistance', 'alertDebug', 'userBookmark',
-                                   'lateralManeuverPlan', 'modelDataV2SP', 'longitudinalPlanSP'] + \
+                                   'lateralManeuverPlan', 'modelDataV2SP', 'longitudinalPlanSP', 'controlsStateAC'] + \
                                    self.camera_packets + self.sensor_packets + self.gps_packets,
                                   ignore_alive=ignore, ignore_avg_freq=ignore,
                                   ignore_valid=ignore, frequency=int(1/DT_CTRL))
@@ -127,6 +141,7 @@ class SelfdriveD:
       self.params.remove("AlphaLongitudinalEnabled")
 
     self.CS_prev = car.CarState.new_message()
+    self.CS_AC_prev = None
     self.AM = AlertManager()
     self.events = Events()
 
@@ -177,6 +192,11 @@ class SelfdriveD:
     self.events_sp = EventsSP()
     self.events_sp_prev = []
 
+    self.events_ac = EventsAC()
+    self.events_ac_prev = []
+    # ACSPilot events (e.g. accFaultedTemporary) participate in the main state machine
+    self.state_machine_events = combine_events(self.events, self.events_ac)
+
     self.mads = ModularAssistiveDrivingSystem(self)
     self.icbm = IntelligentCruiseButtonManagement(self.CP, self.CP_SP)
 
@@ -184,11 +204,12 @@ class SelfdriveD:
 
     self.button_state_tracker = ButtonStateTracker()
 
-  def update_events(self, CS):
+  def update_events(self, CS, CS_AC=None):
     """Compute onroadEvents from carState"""
 
     self.events.clear()
     self.events_sp.clear()
+    self.events_ac.clear()
 
     if self.sm['controlsState'].lateralControlState.which() == 'debugState':
       self.events.add(EventName.joystickDebug)
@@ -244,10 +265,14 @@ class SelfdriveD:
     if self.CP.passive:
       return
 
-    # Block resume if cruise never previously enabled
-    resume_pressed = any(be.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for be in CS.buttonEvents)
-    if not self.CP.pcmCruise and CS.vCruise > 250 and resume_pressed:
-      self.events.add(EventName.resumeBlocked)
+    # Block resume if cruise never previously enabled (ACSPilot: skipped when the
+    # resume button is configured to set a default cruise speed instead)
+    if not self.CP_AC.resumeButtonSetsDefaultVCruise:
+      resume_buttons = (ButtonType.accelCruise, ButtonType.resumeCruise) if self.CP_AC.accelButtonResumesCruise \
+                       else (ButtonType.accelCruise,)
+      resume_pressed = any(be.type in resume_buttons for be in CS.buttonEvents)
+      if not self.CP.pcmCruise and CS.vCruise > 250 and resume_pressed:
+        self.events.add(EventName.resumeBlocked)
 
     # Handle DM
     if not self.CP.notCar:
@@ -285,6 +310,13 @@ class SelfdriveD:
 
       car_events_sp = self.car_events_sp.update(CS, self.events).to_msg()
       self.events_sp.add_from_msg(car_events_sp)
+
+      # ACSPilot events from carStateAC
+      if CS_AC is not None:
+        if CS_AC.stockAccOverride:
+          self.events_ac.add(EventNameAC.stockAccOverride)
+        if CS_AC.accFaultedTemporary:
+          self.events_ac.add(EventNameAC.accFaultedTemporary)
 
       if self.CP.notCar:
         # wait for everything to init first
@@ -499,6 +531,8 @@ class SelfdriveD:
       # TODO: lac.saturated includes speed and other checks, should be pulled out
       if undershooting and turning and lac.saturated:
         self.events.add(EventName.steerSaturated)
+      if self.sm['controlsStateAC'].lateralControlState.saturating:
+        self.events_ac.add(EventNameAC.steerSaturating)
 
     # Check for FCW
     stock_long_is_braking = self.enabled and not self.CP.openpilotLongitudinalControl and CS.aEgo < -1.25
@@ -524,23 +558,31 @@ class SelfdriveD:
     if CS.gearShifter == car.CarState.GearShifter.park and self.mads.enabled:
       self.events.remove(EventName.canBusMissing)
 
-    # Decrement personality on distance button press
+    # Decrement personality on distance button press; ACSPilot adds separate
+    # gap up/down buttons (CS_AC) that step the personality in both directions
     if self.CP.openpilotLongitudinalControl:
+      personality_delta = gap_button_personality_delta(CS_AC)
       if any(not be.pressed and be.type == ButtonType.gapAdjustCruise for be in CS.buttonEvents):
-        self.personality = (self.personality - 1) % 3
+        personality_delta = -1
+      if personality_delta != 0:
+        self.personality = (self.personality + personality_delta) % 3
         self.params.put('LongitudinalPersonality', self.personality)
         self.events.add(EventName.personalityChanged)
 
     self.icbm.run(CS, self.sm['carControl'], self.sm['longitudinalPlanSP'], self.is_metric)
 
   def data_sample(self):
-    _car_state = messaging.recv_one(self.car_state_sock)
+    # carStateAC is published right after carState by card, so blocking on it
+    # keeps the same timing while ensuring carState is already available
+    _car_state_ac = messaging.recv_one(self.car_state_sock_ac)
+    CS_AC = _car_state_ac.carStateAC if _car_state_ac else self.CS_AC_prev
+    _car_state = messaging.recv_one_or_none(self.car_state_sock)
     CS = _car_state.carState if _car_state else self.CS_prev
 
     self.sm.update(0)
 
     if not self.initialized:
-      all_valid = CS.canValid and self.sm.all_checks()
+      all_valid = CS.canValid and CS_AC is not None and self.sm.all_checks()
       timed_out = self.sm.frame * DT_CTRL > 6.
       if all_valid or timed_out or (SIMULATION and not REPLAY):
         available_streams = VisionIpcClient.available_streams("camerad", block=False)
@@ -578,7 +620,7 @@ class SelfdriveD:
            if ps.safetyModel not in IGNORED_SAFETY_MODES):
       self.mismatch_counter += 1
 
-    return CS
+    return CS, CS_AC
 
   def update_alerts(self, CS):
     clear_event_types = set()
@@ -594,7 +636,9 @@ class SelfdriveD:
     alerts = self.events.create_alerts(self.state_machine.current_alert_types, callback_args)
     alerts_sp = self.events_sp.create_alerts(self.state_machine.current_alert_types, callback_args)
 
-    self.AM.add_many(self.sm.frame, alerts + alerts_sp)
+    alerts_ac = self.events_ac.create_alerts(self.state_machine.current_alert_types, callback_args)
+
+    self.AM.add_many(self.sm.frame, alerts + alerts_sp + alerts_ac)
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 
   def publish_selfdriveState(self, CS):
@@ -653,11 +697,25 @@ class SelfdriveD:
       self.pm.send('onroadEventsSP', ce_send_sp)
     self.events_sp_prev = self.events_sp.names.copy()
 
+    # selfdriveStateAC
+    ss_ac_msg = messaging.new_message('selfdriveStateAC')
+    ss_ac_msg.valid = True
+    ss_ac_msg.selfdriveStateAC.overrideByStockAccOnly = override_by_stock_acc_only(self.state_machine.state, self.events)
+    self.pm.send('selfdriveStateAC', ss_ac_msg)
+
+    # onroadEventsAC - logged every second or on change
+    if (self.sm.frame % int(1. / DT_CTRL) == 0) or (self.events_ac.names != self.events_ac_prev):
+      ce_send_ac = messaging.new_message('onroadEventsAC')
+      ce_send_ac.valid = True
+      ce_send_ac.onroadEventsAC.events = self.events_ac.to_msg()
+      self.pm.send('onroadEventsAC', ce_send_ac)
+    self.events_ac_prev = self.events_ac.names.copy()
+
   def step(self):
-    CS = self.data_sample()
-    self.update_events(CS)
+    CS, CS_AC = self.data_sample()
+    self.update_events(CS, CS_AC)
     if not self.CP.passive and self.initialized:
-      self.enabled, self.active = self.state_machine.update(self.events)
+      self.enabled, self.active = self.state_machine.update(self.state_machine_events)
     if not self.CP.notCar:
       self.mads.update(CS)
     self.update_alerts(CS)
@@ -666,6 +724,7 @@ class SelfdriveD:
     self.publish_selfdriveState(CS)
 
     self.CS_prev = CS
+    self.CS_AC_prev = CS_AC
 
   # file reads can block for 100+ ms when the disk is busy, so keep them off the 100 Hz loop
   def params_thread(self, evt):

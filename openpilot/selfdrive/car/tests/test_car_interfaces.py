@@ -5,7 +5,7 @@ from openpilot.common.parameterized import parameterized
 from openpilot.common.fuzzy import capnp_random_dict, fuzzy_test
 
 from openpilot.cereal import custom
-from opendbc.car.structs import car
+from opendbc.car.structs import car, car_custom
 from opendbc.car import DT_CTRL
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.fingerprints import FW_VERSIONS
@@ -45,22 +45,26 @@ class TestCarInterfaces(OpenpilotTestCase):
                                          alpha_long=alpha_long, is_release=False, docs=False)
     car_params_sp = CarInterface.get_params_sp(car_params, car_name, fingerprints, car_fw,
                                                alpha_long=alpha_long, is_release_sp=False, docs=False)
+    car_params_ac = CarInterface.get_params_ac(car_params, car_name, fingerprints, car_fw, alpha_long=alpha_long, docs=False)
     car_interface = CarInterface(car_params, car_params_sp)
+    car_interface.CP_AC = car_params_ac
     car_params = car_interface.CP.as_reader()
     car_params_sp = car_interface.CP_SP
     sunnypilot_interfaces.setup_interfaces(car_interface)
 
     cc_msg = capnp_random_dict(fuzzy, car.CarControl.schema, real_floats=True)
     cc_sp_msg = capnp_random_dict(fuzzy, custom.CarControlSP.schema, real_floats=True)
+    cc_ac_msg = capnp_random_dict(fuzzy, car_custom.CarControlAC.schema, real_floats=True)
     # Run car interface
     now_nanos = 0
     CC = car.CarControl.new_message(**cc_msg)
     CC = CC.as_reader()
     CC_SP = custom.CarControlSP.new_message(**cc_sp_msg)
     CC_SP = CC_SP.as_reader()
+    CC_AC = car_custom.CarControlAC.new_message(**cc_ac_msg).as_reader()
     for _ in range(10):
       car_interface.update([])
-      car_interface.apply(CC, CC_SP, now_nanos)
+      car_interface.apply(CC, CC_SP, now_nanos, c_ac=CC_AC)
       now_nanos += DT_CTRL * 1e9  # 10 ms
 
     CC = car.CarControl.new_message(**cc_msg)
@@ -70,7 +74,7 @@ class TestCarInterfaces(OpenpilotTestCase):
     CC = CC.as_reader()
     for _ in range(10):
       car_interface.update([])
-      car_interface.apply(CC, CC_SP, now_nanos)
+      car_interface.apply(CC, CC_SP, now_nanos, c_ac=CC_AC)
       now_nanos += DT_CTRL * 1e9  # 10ms
 
     # Test controller initialization

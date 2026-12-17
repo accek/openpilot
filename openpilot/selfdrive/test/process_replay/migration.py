@@ -50,6 +50,8 @@ def migrate_all(lr: LogIterable, manager_states: bool = False, panda_states: boo
     migrate_onroadEvents,
     migrate_driverMonitoringState,
     migrate_longitudinalPlan,
+    migrate_carStateAC,
+    migrate_controlsStateAC,
   ]
   if manager_states:
     migrations.append(migrate_managerState)
@@ -537,6 +539,25 @@ def migrate_driverMonitoringState(msgs):
     ops.append((index, as_reader(new_msg)))
 
   return ops, [], []
+
+
+# ACSPilot: logs of other forks lack these, but selfdrived blocks on carStateAC and checks controlsStateAC
+@migration(inputs=["carState"], product="carStateAC")
+def migrate_carStateAC(msgs):
+  add_ops = []
+  for _, msg in msgs:
+    new_msg = messaging.new_message('carStateAC', valid=msg.valid, logMonoTime=msg.logMonoTime + 1)
+    add_ops.append(as_reader(new_msg))
+  return [], add_ops, []
+
+
+@migration(inputs=["controlsState"], product="controlsStateAC")
+def migrate_controlsStateAC(msgs):
+  add_ops = []
+  for _, msg in msgs:
+    new_msg = messaging.new_message('controlsStateAC', valid=msg.valid, logMonoTime=msg.logMonoTime + 1)
+    add_ops.append(as_reader(new_msg))
+  return [], add_ops, []
 
 
 if __name__ == '__main__':
