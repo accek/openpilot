@@ -87,8 +87,13 @@ function launch {
 
   # start manager
   cd openpilot/system/manager
-  if [ ! -f "$DIR/prebuilt" ]; then
-    ./build.py
+  # ACSPilot: skip the build when HEAD is already built and the tree is clean
+  LAST_BUILD_FILE="$DIR/.last_build"
+  touch "$LAST_BUILD_FILE"
+  LAST_BUILD=$(< "$LAST_BUILD_FILE")
+  CURRENT_REVISION=$(git rev-parse HEAD)
+  if [ ! -f "$DIR/prebuilt" ] && ( ! git diff-index --quiet HEAD -- || [ "$CURRENT_REVISION" != "$LAST_BUILD" ] ); then
+    ./build.py && echo -n "$CURRENT_REVISION" > "$LAST_BUILD_FILE"
   fi
   ./manager.py
 

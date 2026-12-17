@@ -17,5 +17,19 @@
     "**/.git",
     "**/.venv",
     "**/__pycache__",
-  ]
+  ],
+  "files.associations": {
+    "*.ejs": "html",
+    "compare": "cpp",
+    "cstdint": "cpp",
+    "array": "cpp",
+    "string": "cpp",
+    "string_view": "cpp",
+    "span": "cpp",
+    "random": "cpp",
+    "bitset": "cpp",
+    "algorithm": "cpp",
+    "format": "cpp"
+  },
+  "editor.formatOnSave": false
 }
