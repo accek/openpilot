@@ -97,7 +97,7 @@ class ModelCache:
     try:
       cached_data = self.params.get(self._CACHE_KEY)
       if not cached_data:
-        cloudlog.warning("No cached model data available")
+        cloudlog.debug("No cached model data available")
         return {}, True
       return cached_data, self._is_expired()
     except Exception as e:
@@ -120,6 +120,12 @@ class ModelFetcher:
     "chestnut": (MODEL_URL_CHESTNUT, "_Chestnut"),
   }
 
+  # Retry schedule after a failed fetch: 1, 2, 4, 8 min, then every FETCH_BACKOFF_MAX_S.
+  # models_manager polls every source; without this, an offline device (or one with a dead DNS)
+  # hammers the URLs on every poll once the caches have expired.
+  FETCH_BACKOFF_MIN_S = 60.0
+  FETCH_BACKOFF_MAX_S = 15 * 60.0
+
   def __init__(self, params: Params):
     self.params = params
     self.model_parser = ModelParser()
@@ -128,6 +134,9 @@ class ModelFetcher:
       for source, (_, suffix) in self.MODEL_SOURCES.items()
     }
     self._refetched: set[str] = set()
+    self._fetch_failures = dict.fromkeys(self.MODEL_SOURCES, 0)
+    self._next_fetch_time = dict.fromkeys(self.MODEL_SOURCES, 0.0)  # monotonic; fetches are allowed once this has passed
+    self._parsed: dict[str, tuple[dict, list[custom.ModelManagerSP.ModelBundle]]] = {}
     self.params.put("ModelManager_ActiveJson", {
       "qcom": self.MODEL_URL,
       "chestnut": self.MODEL_URL_CHESTNUT,
@@ -136,6 +145,29 @@ class ModelFetcher:
   @staticmethod
   def active_source(chestnut_present: bool) -> str:
     return "chestnut" if chestnut_present else "qcom"
+
+  def fetch_backoff(self, source: str) -> float:
+    """Seconds to wait before the next fetch attempt, given the number of consecutive failures so far"""
+    failures = self._fetch_failures[source]
+    if failures == 0:
+      return 0.0
+    return min(self.FETCH_BACKOFF_MIN_S * 2 ** (failures - 1), self.FETCH_BACKOFF_MAX_S)
+
+  def _record_fetch_result(self, source: str, success: bool) -> None:
+    self._fetch_failures[source] = 0 if success else self._fetch_failures[source] + 1
+    self._next_fetch_time[source] = time.monotonic() + self.fetch_backoff(source)
+    if not success:
+      cloudlog.warning(f"Models fetch for {source} failed {self._fetch_failures[source]}x, next attempt in {self.fetch_backoff(source):.0f}s")
+
+  def invalidate(self) -> None:
+    """Drops the memoized parses so the next call re-parses the cached data (resets per-bundle download state)"""
+    self._parsed.clear()
+
+  def _parse_cached(self, source: str, cached_data: dict) -> list[custom.ModelManagerSP.ModelBundle]:
+    """Parses cached data, memoized on the data itself so a polling caller doesn't rebuild the bundle list every time"""
+    if source not in self._parsed or cached_data != self._parsed[source][0]:
+      self._parsed[source] = (cached_data, self.model_parser.parse_models(cached_data))
+    return self._parsed[source][1]
 
   def _fetch_and_cache_models(self, source: str) -> list[custom.ModelManagerSP.ModelBundle] | None:
     """Fetches fresh model data from remote and updates cache.
@@ -190,7 +222,7 @@ class ModelFetcher:
       # manifest still mismatches, the URL is authoritative and the cache is trusted
       if self._cache_matches_source(source, cached_data) or source in self._refetched:
         try:
-          parsed = self.model_parser.parse_models(cached_data)
+          parsed = self._parse_cached(source, cached_data)
         except Exception:
           cloudlog.warning(f"Failed to parse cached models for {source}; refetching", exc_info=True)
         else:
@@ -204,16 +236,21 @@ class ModelFetcher:
         self._refetched.add(source)
         cloudlog.warning(f"Cached models for {source} not valid; refetching once")
 
-    fetched_bundles = self._fetch_and_cache_models(source)
-    if fetched_bundles is not None:
-      return fetched_bundles
+    # after a recent failed fetch, keep serving the (expired) cache quietly until the backoff expires
+    if time.monotonic() >= self._next_fetch_time[source]:
+      fetched_bundles = self._fetch_and_cache_models(source)
+      # a manifest without valid bundles isn't cached, so it has to back off too
+      self._record_fetch_result(source, bool(fetched_bundles))
+      if fetched_bundles is not None:
+        return fetched_bundles
 
-    if not cached_data:
-      cloudlog.warning("Failed to fetch fresh data and no cache available")
+      if not cached_data:
+        cloudlog.warning("Failed to fetch fresh data and no cache available")
+      else:
+        cloudlog.warning("Failed to fetch fresh data. Using expired cache as fallback")
 
-    cloudlog.warning("Failed to fetch fresh data. Using expired cache as fallback")
     try:
-      return self.model_parser.parse_models(cached_data)
+      return self._parse_cached(source, cached_data)
     except Exception:
       return []
 

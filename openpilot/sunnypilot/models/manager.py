@@ -178,6 +178,10 @@ def _remove_file(path: str) -> None:
 class ModelManagerSP:
   """Manages model downloads and status reporting"""
 
+  # How often (in 1 Hz ticks) to re-read the bundle caches when no download is pending. The fetcher
+  # handles remote refresh and retry backoff itself; each consultation still costs JSON params reads.
+  BUNDLE_REFRESH_FRAMES = 10
+
   def __init__(self):
     self.params = Params()
     self.model_fetcher = ModelFetcher(self.params)
@@ -465,7 +469,8 @@ class ModelManagerSP:
       try:
         self.sm.update(0)
         self.chestnut_present = self.sm['deviceState'].chestnutPresent
-        self.source_models = {source: self.model_fetcher.get_bundles_for_source(source) for source in ModelFetcher.MODEL_SOURCES}
+        if not self.source_models or rk.frame % self.BUNDLE_REFRESH_FRAMES == 0:
+          self.source_models = {source: self.model_fetcher.get_bundles_for_source(source) for source in ModelFetcher.MODEL_SOURCES}
         self.available_models = self.source_models[ModelFetcher.active_source(self.chestnut_present)]
         validate_active_bundles(self.params, self.source_models)
         self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
@@ -475,7 +480,11 @@ class ModelManagerSP:
             from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL_REF
             self.params.put("ModelManager_DownloadRef", DEFAULT_MODEL_REF)
 
-        self._process_download_requests()
+        if self.params.get("ModelManager_DownloadRef") is not None:
+          self._process_download_requests()
+          # the download mutated the bundle objects' status fields; re-parse on the next tick so the published list is pristine again
+          self.model_fetcher.invalidate()
+          self.source_models = {}
 
         if self.params.get("ModelManager_ClearCache"):
           self.clear_model_cache()

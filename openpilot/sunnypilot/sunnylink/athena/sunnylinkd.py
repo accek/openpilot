@@ -303,6 +303,10 @@ def run_session(ws_uri: str, retries: int) -> None:
     sys.exit(1)
 
 
+SUNNYLINK_NOT_READY_POLL_S = 60  # how often to re-check SunnylinkEnabled / registration / temp fault while idle
+SUNNYLINK_REGISTRATION_POLL_S = 10
+
+
 def main(exit_event: threading.Event | None = None):
   exit_event = exit_event or threading.Event()
   try:
@@ -310,12 +314,29 @@ def main(exit_event: threading.Event | None = None):
   except Exception:
     cloudlog.exception("failed to set core affinity")
 
-  while sunnylink_need_register(params):
-    cloudlog.info("Waiting for sunnylink registration to complete")
-    time.sleep(10)
+  initialized = False
+  while not exit_event.is_set():
+    if sunnylink_need_register(params):
+      cloudlog.info("Waiting for sunnylink registration to complete")
+      exit_event.wait(SUNNYLINK_REGISTRATION_POLL_S)
+      continue
 
-  update_car_list_param()
+    if not sunnylink_ready(params):
+      # sunnylink is disabled or on a temporary fault. Idle here instead of returning: manage_sunnylinkd
+      # would otherwise respawn a fresh interpreter every minute for as long as the device is offroad.
+      cloudlog.debug(f"sunnylinkd.main: sunnylink not ready, re-checking in {SUNNYLINK_NOT_READY_POLL_S}s")
+      exit_event.wait(SUNNYLINK_NOT_READY_POLL_S)
+      continue
 
+    if not initialized:
+      update_car_list_param()
+      initialized = True
+
+    supervise_sessions(exit_event)
+
+
+def supervise_sessions(exit_event: threading.Event) -> None:
+  """Keeps a sunnylink session connected until sunnylink stops being ready or exit_event is set."""
   # this process only supervises, it has no threads so forking is safe
   session = route_source = None
   conn_retries = 0
@@ -337,10 +358,6 @@ def main(exit_event: threading.Event | None = None):
   finally:
     if session is not None:
       session.kill()
-
-  if not sunnylink_ready(params):
-    cloudlog.debug("Reached end of sunnylinkd.main while sunnylink is not ready. Waiting 60s before retrying")
-    time.sleep(60)
 
 
 if __name__ == "__main__":
