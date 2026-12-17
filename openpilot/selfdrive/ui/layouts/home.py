@@ -23,6 +23,7 @@ class HomeLayoutState(IntEnum):
   HOME = 0
   UPDATE = 1
   ALERTS = 2
+  PRESETS = 3  # ACSPilot
 
 
 class HomeLayout(Widget):
