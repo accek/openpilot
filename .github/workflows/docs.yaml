@@ -23,6 +23,7 @@ env:
 jobs:
   docs:
     name: build docs
+    if: github.repository == 'sunnypilot/sunnypilot'  # ACSPilot: upstream-only docs build (irrelevant for this fork)
     runs-on: ${{
       (github.repository == 'commaai/openpilot') &&
       ((github.event_name != 'pull_request') ||
