@@ -216,7 +216,7 @@ class SoftDisableAlert(Alert):
 class UserSoftDisableAlert(SoftDisableAlert):
   def __init__(self, alert_text_2: str):
     super().__init__(alert_text_2),
-    self.alert_text_1 = "openpilot will disengage"
+    self.alert_text_1 = "ACSPilot will disengage"
     self.audible_alert = AudibleAlert.warningImmediateUser
 
 
