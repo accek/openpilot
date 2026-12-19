@@ -73,7 +73,8 @@ def startup_master_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubM
     branch = "replay"
   else:
     build_metadata = get_build_metadata()
-    origin = build_metadata.openpilot.git_normalized_origin
+    # ACSPilot: show the fork's owner (e.g. github.com/accek), not the repository name
+    origin = build_metadata.openpilot.git_normalized_origin.rsplit("/", 1)[0]
     branch = get_short_branch()  # Ensure get_short_branch is cached to avoid lags on startup
   return StartupAlert("Ensure you are familiar how this fork works", f"Software: {origin}/{branch}", alert_status=AlertStatus.userPrompt)
 
@@ -812,7 +813,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
 
   EventName.speedTooLow: {
     ET.IMMEDIATE_DISABLE: Alert(
-      "openpilot Canceled",
+      "ACSPilot Canceled",
       "Speed too low",
       AlertStatus.normal, AlertSize.mid,
       Priority.HIGH, VisualAlert.none, AudibleAlert.disengage, 3.),

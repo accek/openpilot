@@ -1419,7 +1419,7 @@
       "icon": "toggles",
       "order": 5,
       "remote_configurable": true,
-      "description": "Core openpilot feature toggles",
+      "description": "Core feature toggles",
       "sections": [
         {
           "id": "core_toggles",
