@@ -47,6 +47,8 @@ class PrimeState:
     self._onroad_fetch_window_start = float('-inf')
 
     set_offroad_alert("Offroad_Pairing", self.prime_type <= PrimeType.UNPAIRED)
+    # ACSPilot: comma's "uploads ignored" flag is not shown; clear an alert left by an earlier build
+    set_offroad_alert("Offroad_UploadsIgnored", False)
 
     self._running = False
     self._thread = None
@@ -70,8 +72,6 @@ class PrimeState:
       response = api_get(f"v1.1/devices/{dongle_id}", timeout=self.API_TIMEOUT, access_token=identity_token, session=self._session)
       if response.status_code == 200:
         data = response.json()
-        set_offroad_alert("Offroad_UploadsIgnored", bool(data.get("ignore_uploads")))
-
         is_paired = data.get("is_paired", False)
         prime_type = data.get("prime_type", 0)
         self.set_type(PrimeType(prime_type) if is_paired else PrimeType.UNPAIRED)
